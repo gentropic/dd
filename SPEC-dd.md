@@ -71,16 +71,38 @@ User visits <base>/c/<id>/...
   │       ↓                                                         │
   │       bootstrapper runs:                                        │
   │         1. parse <base> and <id> from location.pathname         │
-  │         2. open IDB, verify image exists in `images` store      │
+  │         2. open IDB, check if image <id> exists in `images`     │
+  │            ├─ exists →                                          │
   │         3. check sessionStorage attempt counter (see §10)       │
   │         4. register dd.js with scope <base>/c/<id>/             │
   │         5. await activation                                     │
   │         6. fire sentinel probe to verify interception           │
   │         7. location.reload() — runtime takes over from here     │
+  │            └─ missing → switch to install mode (see §4.1)       │
   └─────────────────────────────────────────────────────────────────┘
 ```
 
 The path segment `/c/` replaces the PoC's `/apps/`. Short, container-flavored, and avoids semantic collision with app-store path conventions.
+
+### 4.1 Install from a shared link
+
+When the bootstrapper finds no image record for the requested id, it does not error — it switches to install mode. The page renders:
+
+- A short message: *"Container `<short-id>` isn't installed on your dd yet. If you have its zip, drop it here to install."* (`<short-id>` is the first 8 chars of the requested hash, per §6.5.)
+- A drop zone and file picker (`accept=".zip"`).
+- A secondary link to `dd.gentropic.org/` (the manager) for users who landed here by accident.
+
+On zip drop or file selection:
+
+1. Validate per §6.3 (well-formed zip, `dd.json` present, schema check, path-traversal guard, size caps).
+2. Compute the content hash per §6.7.
+3. **If the computed hash matches the URL id:** write the image record and the `gcu:img:<id>` marker (same code path as the manager's publish), then continue with the normal bootstrap flow (steps 3–7 in §4 above).
+4. **If the hash does not match:** refuse and explain in plain language — *"The zip you dropped is a different container (`<short-of-dropped>`) than the URL requests (`<short-of-requested>`). It's still a valid dd image; would you like to install it from the manager instead?"* with a link to `dd.gentropic.org/`.
+5. **If the dropped file isn't a valid dd image:** show the structured §6.3 error inline.
+
+A trusted-mode image installed via this flow still requires the §11 consent dialog before the record is written. The flow is otherwise unchanged from the manager's zip-upload path; it just happens at the container's URL rather than at the manager's.
+
+This makes `dd.gentropic.org/c/<hash>/` a complete content-addressed install handle: a URL anyone can share, with a paired zip anyone can verify and install.
 
 ## 5. IndexedDB schema
 
@@ -88,7 +110,7 @@ Database name: `gentropic-dd`, version 1.
 
 | Store | Key | Value |
 |-------|-----|-------|
-| `images`  | `id` (UUID v4) | `{ id, createdAt, manifest, files }` — see §6 for `manifest` schema; `files` is `{ [path: string]: Blob }` keyed by archive-relative path (no leading slash). |
+| `images`  | `id` (content hash, lowercase hex sha256) | `{ id, createdAt, manifest, files }` — see §6 for `manifest` schema; `files` is `{ [path: string]: Blob }` keyed by archive-relative path (no leading slash). `id` is derived from the file tree contents per §6.7. |
 | `storage` | `${id}:${key}` | `{ value }` — per-container scoped persistent storage, accessed by strict-mode guests via host calls. |
 
 The `images` record is the unpacked form of an image archive. Storing files unpacked (as Blobs in IDB) means the runtime serves them without per-request decompression. Repacking back to a zip happens on export.
@@ -153,6 +175,9 @@ Before storing an image, the manager must:
 - Verify `dd.json` exists at the archive root and parses as JSON. (Absence is a clear "not a dd image" error, not a validation failure.)
 - Verify the manifest matches the schema: `spec`, `name`, `themeColor`, `isolation`, `entryPoint` present and well-typed.
 - Verify `spec` is supported. v1 supports `spec: 1`.
+- Verify `themeColor` is a syntactically valid CSS color (hex `#rgb`/`#rrggbb`, `rgb()`/`rgba()`, or a recognized named color). The rendering layer (§11.1) trusts this validation when it writes the value into a `style` attribute or CSS variable.
+- Verify `iconText`, if present, is 1–2 characters of plain text.
+- Verify `isolation` is exactly `"trusted"` or `"strict"`.
 - Verify the `entryPoint` file exists in the archive.
 - If `icons` is present, verify each `src` exists in the archive.
 - Reject path traversal: no entry name may contain `..`, no entry may start with `/`.
@@ -169,7 +194,7 @@ The image manager supports two paths, both producing the same internal IDB recor
 
 2. **Zip upload.** User drops a `.zip` onto the manager (or picks one through a file input). The manager unzips it in-browser using JSZip, validates per §6.3, and writes the record. Targets the `@gcu/build` / Auditable Works / external-tooling workflow. JSZip was chosen over a hand-rolled `DecompressionStream` + central-directory parser for v1 to inherit a mature implementation's bug-hunt history; the ~100 KB cost is acceptable for the manager (it does not load into containers).
 
-Both paths assign a fresh UUID v4 as the image id. Importing the same archive twice produces two distinct images.
+Both paths compute the image id as a content hash over the file tree (see §6.7). Importing the same content twice is idempotent: the second import notices the id already exists, surfaces the existing record ("this image is already installed as `<name>`"), and writes no duplicate. Editing any byte in any file produces a new hash, hence a new id, hence a separate image — the original record is untouched.
 
 ### 6.5 Export
 
@@ -177,13 +202,32 @@ The image manager exposes a per-image "Download as zip" action. It re-zips the I
 
 - `dd.json` is the stored `manifest` serialized as JSON.
 - Each entry in `files` becomes a zip entry at the same archive-relative path.
-- The output is offered as a download with filename `<slug>-<short-id>.zip` where `<slug>` is a kebab-case of `name` and `<short-id>` is the first 8 characters of the UUID.
+- The output is offered as a download with filename `<slug>-<short-id>.zip` where `<slug>` is a kebab-case of `name` and `<short-id>` is the first 8 characters of the content hash id.
 
 Export is byte-stable: round-tripping `import → export` produces an archive with the same logical content (path set and bytes), though zip-level details (compression level, ordering, timestamps) may differ.
 
 ### 6.6 Carrying data
 
 Because the archive can include arbitrary files, images can ship data alongside code. A guest can `fetch('data.json')` (relative to its scope) and the runtime serves it from `files['data.json']`. This makes an image a self-contained code + data bundle — useful for static atlases, cached datasets, flashcard decks, and notebook outputs.
+
+### 6.7 Canonical content hash (image id)
+
+The image id is a content hash over the **file tree**, not the zip bytes. Zip-encoding details — compression level, entry ordering, timestamps, central-directory layout — vary across packers and would break content addressing if hashed directly. Two archives whose unpacked file trees are identical must produce the same id.
+
+Algorithm:
+
+1. Collect every file in the archive as a `(path, bytes)` pair, including `dd.json`. Paths are archive-relative with no leading slash, exactly as they appear in `files[*]`.
+2. For each file, compute `sha256(bytes)` and lowercase-hex-encode it.
+3. Sort the pairs by `path` in **Unicode code-point order** (the default `Array.prototype.sort()` comparison on JavaScript strings).
+4. Build the canonical manifest as the UTF-8 byte concatenation of `<path>\t<hex-sha256>\n` lines, in sorted order. The trailing newline on the last line is included.
+5. The image id is `sha256(canonical-manifest)`, lowercase hex (64 chars).
+
+This is computed using SubtleCrypto in the browser. SubtleCrypto requires a secure context, which dd already requires (service workers need it too).
+
+Two consequences worth being explicit about:
+
+- **The URL `dd.gentropic.org/c/<id>/` is a content-addressed install handle.** Anyone with the URL and the matching zip can install and run the container. The recipient's dd verifies the zip hashes to the requested id before installing — see §4.1 for the install-from-shared-link flow.
+- **Round-tripping export → import preserves the id** (§6.5 export only depends on `manifest` and `files`, both of which are part of the canonical hash input; zip encoding differences in the re-exported file don't affect the hash because the hash is over the tree, not the zip).
 
 ## 7. The runtime
 
@@ -227,6 +271,17 @@ The manifest filename should be `manifest.webmanifest` (correct MIME, fewer brow
 ```
 
 Setting `id` to the scope path is what makes each container a distinct installable entity in Chrome/Edge. Without it, all dd-published PWAs collapse into a single install record.
+
+**Fallback icon generation.** When the manifest does not provide matching `icons` entries, the runtime renders a canvas-based fallback for both `icon-192.png` and `icon-512.png` requests. The two sizes are produced by the same algorithm, parameterized by canvas dimension:
+
+1. Create an `OffscreenCanvas(size, size)`. Fill the entire canvas with `manifest.themeColor`.
+2. Render `manifest.iconText` (1–2 characters, validated at ingestion) centered:
+   - Font: `bold ${Math.round(size * 0.55)}px system-ui, sans-serif`.
+   - `textAlign: 'center'`, `textBaseline: 'middle'`.
+   - Fill color: white (`#ffffff`) if `themeColor` is dark, black (`#000000`) if light. Compute relative luminance from `themeColor` using the standard sRGB formula; threshold at 0.5.
+3. Encode as PNG via `canvas.convertToBlob({ type: 'image/png' })` and serve with `Content-Type: image/png`.
+
+Generated icons are computed on demand per request (small, fast, cacheable by the browser via standard HTTP caching). No need to materialize them at publish time.
 
 For sub-resource serving, Content-Type comes from a small file-extension lookup table (html, css, js, json, png, jpg, webp, svg, woff2, ...). Unknown extensions get `application/octet-stream`.
 
@@ -452,7 +507,7 @@ Single page, single file (`index.html`). Capabilities:
 
 - **List existing images.** Read `images` store, sort by `createdAt` desc. Show name, isolation badge, created date, short-id, and storage size (sum of file blob sizes).
 - **Publish via inline HTML.** Form: name, optional short_name, theme color picker, icon letter, isolation toggle (defaults to strict), HTML textarea (defaults to a generated test page). Synthesizes a manifest, packages the HTML, writes the record, writes the `gcu:img:*` marker, requests `navigator.storage.persist()`, refreshes list. Trusted-mode selection in this path is implicit consent — the user is publishing their own code.
-- **Publish via zip upload.** Drop zone and file picker (`accept=".zip"`). Reads the archive, validates per §6.3, writes the record, writes the `gcu:img:*` marker, refreshes list. On validation failure, shows the structured error inline without writing anything. Helpful early error: if `dd.json` is missing at the root, say so plainly ("this is a zip, but it isn't a dd image").
+- **Publish via zip upload.** Drop zone and file picker (`accept=".zip"`). Reads the archive, validates per §6.3, computes the content hash id per §6.7, writes the record, writes the `gcu:img:*` marker, refreshes list. On validation failure, shows the structured error inline without writing anything. Helpful early error: if `dd.json` is missing at the root, say so plainly ("this is a zip, but it isn't a dd image"). **Duplicate detection:** if an image with the computed hash already exists in IDB, do not create a second record — surface the existing one in-place with a "this image is already installed as `<name>`" notice.
 - **Trusted-mode consent dialog.** Before publishing any image whose manifest declares `"isolation": "trusted"` via the zip-upload path, the manager must show an explicit confirmation dialog naming the image and stating in plain language: *trusted-mode containers have full access to dd's storage on this subdomain — they can inspect, modify, or delete any image or per-container data, including themselves. Only publish trusted images from sources you trust.* The dialog offers Cancel and "Publish in trusted mode." There is no "downgrade to strict instead" option; the image author chose trusted because the image needs trusted (e.g. a `hyper` build that would be useless without host access). Inline-HTML publishing does not show this dialog because the user authored the code themselves; the isolation toggle in that form serves the same role.
 - **Open a container.** Link to `<base>/c/<id>/`.
 - **Export an image.** Per-image button that re-zips the IDB record per §6.5 and triggers a download.
@@ -465,7 +520,21 @@ Single page, single file (`index.html`). Capabilities:
 - **Boot.** On manager page load, write/refresh the `gcu:tool:dd` marker per §8.1.
 - **Show overall storage usage** via `navigator.storage.estimate()`.
 
-UI style: match GCU Switchboard design tokens (cool neutral surfaces, semantic accent colors, Barlow + Space Mono). The PoC's inline Google-blue styling should not survive into dd.
+UI style: follow GCU Switchboard. Canonical tokens, accent semantics (orange=action, teal=info, green=go, amber=caution, red=fault, indigo=selected), typography rules (Barlow for humans, Space Mono for machines), and the light/dark scheme (`:root` = equipment gray, `[data-theme="dark"]` = basalt) live at `gentropic/auditable/ext/switchboard/SPEC.md`. The working `--sw-*` raw-token + `--au-*` semantic-layer block is at `gentropic/auditable/src/style.css` (top ~100 lines). For dd v1, inline the `--sw-*` block and add a `--dd-*` semantic mapping on top — components read only `--dd-*`, never `--sw-*` directly. Single-file deploy ethos rules out depending on a separate stylesheet package; that may change when `github.com/gentropic/switchboard` ships as a standalone single-file CSS package per Switchboard SPEC §9. The PoC's inline Google-blue styling should not survive into dd.
+
+### 11.1 Rendering untrusted image metadata safely
+
+Image manifests come from arbitrary zips and are therefore **untrusted input**. The manager and the `404.html` install-from-shared-link panel (§4.1) both render fields from these manifests — `name`, `shortName`, `themeColor`, `iconText`, file paths in the listing, byte counts, etc.
+
+The manager runs at the host origin with full IDB read/write. An unescaped string injected into the manager DOM is therefore a full-origin XSS that can read or destroy every image and every container's persistent storage. The same is true for the bootstrapper. This is a primary security boundary, not a defense-in-depth nicety.
+
+Rendering discipline:
+
+- All manifest strings (and any other archive-derived strings) are inserted via `textContent` or attribute setters (`element.setAttribute(...)`, `element.style.setProperty(...)`), **never** via `innerHTML`, `outerHTML`, `insertAdjacentHTML`, template-string-into-DOM, or unsanitized attribute injection.
+- `themeColor` is a CSS color string and must be validated before being written into a `style` attribute or CSS variable. A simple regex restricting to `#rgb`/`#rrggbb`/`rgb()`/`rgba()`/named colors is sufficient; anything else is rejected at ingestion (§6.3) rather than at rendering.
+- File paths from `dd.json.icons[*].src` and from the archive's file list are similarly validated at ingestion (§6.3 path-traversal guard already covers the worst cases) and rendered as plain text.
+
+The manifest validator (§6.3) does not need to lint string content for HTML/JS-like substrings — the rendering layer is the boundary. Validators that try to filter "dangerous-looking" strings end up wrong in both directions (false positives on benign content, false negatives on novel injection vectors). Let strings be arbitrary text; render them as arbitrary text.
 
 ## 12. Deployment
 
@@ -514,8 +583,7 @@ The factory PoC's "this technique appears to be novel" sentence is incorrect and
 ## 15. Known limitations (v1, to document, not to fix)
 
 - **Trusted-mode containers share IDB.** Documented trade-off for full same-origin power. Users who want isolation pick strict mode.
-- **No image update/versioning.** A published image is immutable. Edits require delete + republish, which changes the id and thus the install identity. Update flow is a v2 design question.
-- **`crypto.randomUUID()` requires a secure context.** GitHub Pages (HTTPS) and `localhost` work fine. Plain-HTTP serving (Termux on phone LAN) needs a `crypto.getRandomValues`-based UUID fallback. Implement the fallback in v1; the Termux path is too important to give up.
+- **No image update/versioning.** A published image is immutable. Because the id is the content hash of the file tree (§6.7), any edit produces a new id — hence a new install identity. There is no in-place "this is v2 of that image" relationship; old and new versions coexist as separate images. An update flow that lets a user migrate persistent storage from one id to its successor (or attaches a stable "channel" identifier alongside the content hash) is a v2 design question.
 - **No quota management.** Images can accumulate without bound until the browser evicts. The manager shows `navigator.storage.estimate()` but does not enforce per-image quotas. Per-container reset and delete are available inline (§10.3, §11) for the cases where users do hit limits.
 - **IDB schema is frozen for v1.** The `gentropic-dd` IDB is shared across all containers, and SW updates propagate per-scope and non-atomically (see §7). A schema change in `dd.js` would mean some containers running the old SW temporarily see a schema they don't understand. v1 pins the schema at version 1 and forbids migrations. Schema evolution — per-container schema stamps, a hard cutover ceremony, or a routing layer — is a v2 design problem we now know exists.
 - **No image signing.** dd image zips are unauthenticated. Trust is by source (you got it from someone you trust) and inspection (it's a plain zip, you can read it). Sidecar ed25519 signatures (e.g. an `image.zip.sig` companion file) deferred to v2.
@@ -532,23 +600,25 @@ The factory PoC's "this technique appears to be novel" sentence is incorrect and
 ## 17. Deliverables for v1
 
 1. `index.html` — reference image manager UI (dual ingestion, export button, isolation toggle, storage usage display, `gcu:tool:dd` marker write on boot, `gcu:img:*` marker writes on publish/delete, GCU Switchboard styling).
-2. `404.html` — bootstrapper with sessionStorage counter, sentinel probe, and inline recovery panel (retry / delete) per §10.3.
+2. `404.html` — bootstrapper with sessionStorage counter, sentinel probe, inline recovery panel (retry / delete) per §10.3, and install-from-shared-link panel per §4.1.
 3. `dd.js` — runtime SW with cached DB connection, image-format-aware routing, host-call broker.
 4. `shell.html` — strict-mode outer shell with host-call dispatch.
 5. Shared in-browser zip pack/unpack helper used by both ingestion and export.
 6. Shared in-browser dd-image validator (`dd.json` schema check + zip-safety checks per §6.3).
 7. Shared per-container cleanup helper consumed by both `index.html`'s delete action and `404.html`'s recovery panel.
-8. `examples/hello/` source + `examples/hello.zip` packed — minimal trusted image.
-9. `examples/isolated/` source + `examples/isolated.zip` packed — strict image demonstrating `storage` host calls and a persisted counter.
-10. `README.md` — accurate prior-art credits, container-runtime framing as the lede, honest novelty claim, ingestion and export documented, recovery story (§10.3 inline + hyper-as-an-image for forensics, per §12) explained.
-11. `docs/boot-flow.md`, `docs/image-format.md`, `docs/isolation.md`, `docs/host-calls.md`, `docs/gcu-integration.md` — short focused references.
-12. CI: Playwright (or similar) tests that:
+8. Shared canonical content-hash helper (§6.7) consumed by the manager's publish paths and the bootstrapper's install-from-link panel.
+9. `examples/hello/` source + `examples/hello.zip` packed — minimal trusted image.
+10. `examples/isolated/` source + `examples/isolated.zip` packed — strict image demonstrating `storage` host calls and a persisted counter.
+11. `README.md` — accurate prior-art credits, container-runtime framing as the lede, honest novelty claim, ingestion and export documented, recovery story (§10.3 inline + hyper-as-an-image for forensics, per §12) explained.
+12. `docs/boot-flow.md`, `docs/image-format.md`, `docs/isolation.md`, `docs/host-calls.md`, `docs/gcu-integration.md` — short focused references.
+13. CI: Playwright (or similar) tests that:
     - publish via inline HTML, visit the container URL, verify install criteria
-    - publish via zip upload, verify identical resulting record
-    - export, re-import, verify byte-stable round-trip on file paths and content
+    - publish via zip upload, verify identical resulting record and that the recorded id matches the canonical content hash computed independently from the source files
+    - export, re-import on a second profile (different `gentropic-dd` IDB), verify the id is identical — content addressing is deterministic across machines
     - exercise a strict-mode host-call round trip
     - verify `gcu:tool:dd` and `gcu:img:*` markers are written and removed correctly on publish/delete
     - exercise multi-container SW update propagation: publish two containers, ship a modified `dd.js` (e.g. one that returns an extra header from the sentinel route), visit each container in turn, verify both serve the updated runtime — confirms the §7 assumption that the standard SW update flow works across N scope registrations of one script.
+    - exercise §4.1 install-from-shared-link: visit `/c/<id>/` for an image not in IDB, drop a matching zip, verify install completes and the container launches; then visit the same URL with a non-matching zip and verify the hash-mismatch error is shown without writing a record.
 
 ## 18. License
 
